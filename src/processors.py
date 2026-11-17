@@ -1099,7 +1099,8 @@ class SegmentationProcessor:
         rgb_image: numpy.ndarray,
     ) -> numpy.ndarray:
         """
-        Dense CRF inference over the full image grid.
+        Dense CRF inference over the full image grid. 
+        See the [PyDenseCRF Python wrapper](https://github.com/lucasb-eyer/pydensecrf/tree/master)
 
         Parameters
         ----------
