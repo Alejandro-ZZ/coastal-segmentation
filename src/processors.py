@@ -1,12 +1,15 @@
 import logging
 from pathlib import Path
-from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
-from typing import Sequence
-from typing import Tuple
-from typing import Union
+from typing import (
+    Any, 
+    cast,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union
+)
 
 import time
 from datetime import datetime, timezone
@@ -20,7 +23,9 @@ import skimage
 import sklearn
 
 from pydensecrf.utils import unary_from_softmax
-from sklearn.base import ClassifierMixin, clone
+from sklearn.base import ClassifierMixin, clone, BaseEstimator
+from sklearn.utils.validation import check_is_fitted
+from sklearn.exceptions import NotFittedError
 
 
 logger = logging.getLogger("Processors")
@@ -563,6 +568,9 @@ class PreprocessingBlock:
             ")"
         )
 
+# TODO:
+#   * Design this as a Builder / Pipeline pattern with method chaining and storing callables in an internal list.
+#   * See as reference: ``tf.data.Dataset``
 class PostprocessingBlock:
     """
     Independent postprocessing block: majority-vote smoothing + color visualization.
@@ -658,7 +666,7 @@ class PostprocessingBlock:
         self._check_color(color)
         if color in self.colors:
             raise ValueError(f"Input color {color} conflicts with class colors: {self.colors}")
-        self._bg_color = tuple(color)
+        self._bg_color = ( color[0], color[1], color[2] )
         logger.debug(f"Updated {self}")
         return self
 
@@ -755,6 +763,10 @@ class PostprocessingBlock:
 
         logger.debug("[Finish] _apply_majority_filter")
         return predicted_labels
+
+    # TODO Include an morphological smooth filter using opening + closing operations to smooth the label mask
+    def _apply_morphological_smooth(self):
+        pass 
 
     def apply(
             self,
@@ -969,7 +981,7 @@ class SegmentationProcessor:
 
         # Classifier -------------------------------------
         self.class_names: List[str] = list(classes)
-        self.classifier: ClassifierMixin = clone(classifier)
+        self.classifier: ClassifierMixin = clone(cast(BaseEstimator, classifier))
         self.training_metadata: Optional[dict] = None
 
         # Feature extractor ------------------------------
@@ -999,8 +1011,8 @@ class SegmentationProcessor:
 
         # Check sklearn utility
         try:
-            sklearn.utils.validation.check_is_fitted(self.classifier)
-        except sklearn.exceptions.NotFittedError as e:
+            check_is_fitted(cast(BaseEstimator, self.classifier))
+        except NotFittedError as e:
             raise ValueError(invalid_msg) from e
 
     @staticmethod
@@ -1032,7 +1044,8 @@ class SegmentationProcessor:
 
         for img_filename, img_group in annotations_data.groupby("ImageFile"):
             # Load and preprocess image
-            rgb_image = skimage.io.imread(images_path / img_filename)
+            image_file = images_path / str(img_filename)
+            rgb_image = skimage.io.imread(image_file)
             image = self.preprocessing.transform(rgb_image)
 
             # Extract features
@@ -1445,11 +1458,24 @@ class SegmentationProcessor:
         logger.debug("[Finish] predict_image")
         return final_results
 
-    def to_pkl(self, filepath: Path):
+    def to_pkl(self, filepath: Union[Path, str]):
         """Serialize this processor to a compressed joblib PKL file."""
+        filepath = Path(filepath)
         filepath.parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self, filepath)
         logger.info(f"Processor saved: '{filepath}'")
+
+    @classmethod
+    def from_pkl(cls, filepath: Union[Path, str]) -> "SegmentationProcessor":
+        """Deserialize a processor from a compressed joblib PKL file."""
+        filepath = Path(filepath)
+        if not filepath.exists():
+            raise FileNotFoundError(f"File not found: '{filepath}'")
+        processor = joblib.load(filepath)
+        if not isinstance(processor, SegmentationProcessor):
+            raise TypeError(f"Loaded object is not a SegmentationProcessor: {type(processor)}")
+        logger.info(f"Processor loaded: '{filepath}'")
+        return processor
 
     def get_metadata(self) -> dict:
         """JSON-serializable metadata dictionary."""
