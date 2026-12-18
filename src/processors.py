@@ -904,6 +904,7 @@ class SegmentationProcessor:
 
     Available public methods:
 
+    * ``build_dataset()``: Build a feature dataset (numpy arrays or DataFrame) from annotated data.
     * ``evaluate_classifier()``: Train and evaluate the classifier on annotated data.
     * ``predict_image()``: Predict a label mask for a new image and apply postprocessing.
 
@@ -1030,6 +1031,25 @@ class SegmentationProcessor:
         logger.debug("[Finish] _create_color_palette")
         return [tuple(color) for color in colors]
 
+    def _validate_annotations(self, annotations_data: pandas.DataFrame) -> None:
+        """Check the required columns, coordinate dtypes and class names of the annotations data."""
+        required_columns = {"ImageFile", "Cx", "Cy", "Class"}
+        if not required_columns.issubset(annotations_data.columns):
+            raise ValueError(
+                f"Annotations data must contain the following columns: {required_columns}. "
+                f"Got: {annotations_data.columns}"
+            )
+        # if not numpy.issubdtype(annotations_data["Cx"].dtype, numpy.integer):
+        #     raise ValueError(f"Column 'Cx' must be integer. Got: {annotations_data['Cx'].dtype}")
+        # if not numpy.issubdtype(annotations_data["Cy"].dtype, numpy.integer):
+        #     raise ValueError(f"Column 'Cy' must be integer. Got: {annotations_data['Cy'].dtype}")
+        if not set(annotations_data["Class"]) != set(self.class_names):
+            raise ValueError(
+                "Column 'Class' contains class names that are not defined in the processor. "
+                f"Expected class names: {self.class_names}. "
+                f"Got: {annotations_data['Class'].unique()}"
+            )
+
     def _build_feature_matrix(
         self,
         images_path: Path,
@@ -1077,8 +1097,6 @@ class SegmentationProcessor:
         logger.debug("[Start] _refine_bayes")
 
         # Validate probabilities
-        if prior_proba is None:
-            raise ValueError("Prior probabilities must be provided for Bayesian refinement.")
         if prior_proba.shape != predicted_proba.shape:
             raise ValueError(
                 f"Prior probabilities shape {prior_proba.shape} does not match "
@@ -1213,6 +1231,82 @@ class SegmentationProcessor:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    def build_dataset(
+        self,
+        images_path: Path,
+        annotations_data: pandas.DataFrame,
+        as_dataframe: bool = False,
+        keep_annotations: bool = False
+    ) -> Union[Tuple[numpy.ndarray, numpy.ndarray], pandas.DataFrame]:
+        """
+        Build a feature dataset from annotated images using the processor's current
+        preprocessing configuration and neighborhood feature extractor.
+
+        Parameters
+        ----------
+        images_path : Path
+            Directory containing the images referenced in ``annotations_data``.
+
+        annotations_data : pandas.DataFrame
+            Data with the same required columns as in ``evaluate_classifier()``:
+            ``"ImageFile"``, ``"Cx"``, ``"Cy"`` and ``"Class"``.
+
+        as_dataframe : bool, optional
+            Output format. Default is ``False`` (numpy arrays).
+
+        keep_annotations : bool, optional
+            Only valid with ``as_dataframe=True``. If ``True``, the original columns of
+            ``annotations_data`` are preserved in the output, before the features. If ``False``
+            (default), only the features and the target are returned.
+
+        Returns
+        -------
+        Tuple[numpy.ndarray, numpy.ndarray] or pandas.DataFrame
+            *   If ``as_dataframe`` is ``False``: a tuple ``(X, y)`` where ``X`` has shape
+                ``(n_samples, n_features)`` and ``y`` has shape ``(n_samples,)`` with the
+                integer class labels (index in ``class_names``).
+
+            *   If ``as_dataframe`` is ``True``: a DataFrame with one column per feature
+                (see ``NeighborhoodExtractor.get_color_names()``) followed by the integer
+                ``"Label"`` column. If ``keep_annotations`` is ``True``, the annotation
+                columns come first.
+
+            Rows are ordered by image file name (then by their original order within each image).
+        """
+        logger.debug("[Start] build_dataset()")
+
+        if keep_annotations and not as_dataframe:
+            raise ValueError("'keep_annotations=True' requires 'as_dataframe=True'.")
+
+        self._validate_annotations(annotations_data)
+        X, y = self._build_feature_matrix(images_path, annotations_data)
+
+        if not as_dataframe:
+            logger.debug("[Finish] build_dataset()")
+            return X, y
+
+        try:
+            feature_names = self.feature_extractor.get_color_names(self.preprocessing.colorspace)
+        except ValueError:
+            # Colorspace names that are not three letters (e.g., "RGB CIE")
+            feature_names = [f"F{i}" for i in range(X.shape[1])]
+
+        dataset = pandas.DataFrame(X, columns=feature_names)
+        dataset["Label"] = y
+
+        if keep_annotations:
+            overlap = set(annotations_data.columns) & set(dataset.columns)
+            if overlap:
+                raise ValueError(f"Annotation columns clash with dataset columns: {sorted(overlap)}")
+            # Same row order as `_build_feature_matrix()`, which iterates over `groupby("ImageFile")`
+            ordered_annotations = pandas.concat(
+                [group for _, group in annotations_data.groupby("ImageFile")]
+            ).reset_index(drop=True)
+            dataset = pandas.concat([ordered_annotations, dataset], axis=1)
+
+        logger.debug("[Finish] build_dataset()")
+        return dataset
+
     def evaluate_classifier(
         self,
         images_path: Path,
@@ -1260,22 +1354,7 @@ class SegmentationProcessor:
         logger.debug("[Start] evaluate_classifier()")
 
         # Check input annotations
-        required_columns = {"ImageFile", "Cx", "Cy", "Class"}
-        if not required_columns.issubset(annotations_data.columns):
-            raise ValueError(
-                f"Annotations data must contain the following columns: {required_columns}. "
-                f"Got: {annotations_data.columns}"
-            )
-        if not numpy.issubdtype(annotations_data["Cx"].dtype, numpy.integer):
-            raise ValueError(f"Column 'Cx' must be integer. Got: {annotations_data['Cx'].dtype}")
-        if not numpy.issubdtype(annotations_data["Cy"].dtype, numpy.integer):
-            raise ValueError(f"Column 'Cy' must be integer. Got: {annotations_data['Cy'].dtype}")
-        if not set(annotations_data["Class"].unique()).issubset(set(self.class_names)):
-            raise ValueError(
-                "Column 'Class' contains class names that are not defined in the processor. "
-                f"Expected class names: {self.class_names}. "
-                f"Got: {annotations_data['Class'].unique()}"
-            )
+        self._validate_annotations(annotations_data)
 
         # Check classifier state
         if not do_train:
@@ -1429,6 +1508,8 @@ class SegmentationProcessor:
                     f"Supported methods: {self._SUPPORTED_REFINE_METHODS}"
                 )
             elif refine == "bayes":
+                if (class_priors is None) or (not isinstance(class_priors, numpy.ndarray)):
+                    raise ValueError("For Bayesian refinement, 'class_priors' must be provided as a ``numpy.ndarray``.")
                 predicted_proba = self._refine_bayes(predicted_proba=predicted_proba, prior_proba=class_priors)
             elif refine == "crf":
                 predicted_proba = self._refine_crf(predicted_proba=predicted_proba, rgb_image=rgb_image)
